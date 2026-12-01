@@ -1,76 +1,91 @@
 require('dotenv').config();
 
-const cors = require('cors');
+const http = require('http');
 const express = require('express');
-const mongoose = require('mongoose');
-const authRoutes = require('./routes/authRoutes');
-const chatRoutes = require('./routes/chatRoutes');
-const { conversarPublico } = require('./controllers/chatController');
+const cors = require('cors');
 
-const apiKey = process.env.GEMINI_API_KEY;
-const mongoUri = process.env.MONGO_URI;
-const porta = process.env.PORT || 3000;
-
-if (!apiKey) {
-    console.error('ERRO: GEMINI_API_KEY não encontrada.');
-    process.exit(1);
-}
+const conectarBanco = require('./config/db');
+const { verificarOrigem } = require('./config/cors');
+const configurarSocket = require('./socket');
+const rotasHealth = require('./routes/health');
+const rotasAuth = require('./routes/auth');
+const rotasChat = require('./routes/chat');
+const analyticsRoutes = require('./routes/analyticsRoutes');
 
 const app = express();
+const PORTA = process.env.PORT || 3000;
 
-app.use(cors());
-app.use(express.json());
+// ---------- CORS ----------
+// A mesma regra (config/cors.js) vale para o Express e para o Socket.io.
+// Em dev, deixa passar qualquer localhost.
+app.use(cors({ origin: verificarOrigem }));
 
-app.get('/api/status', (req, res) => {
-    res.status(200).json({ status: 'Servidor da IA Operacional' });
+app.use(express.json({ limit: '2mb' }));
+
+// ---------- ROTAS PÚBLICAS (antes de qualquer JWT) ----------
+app.use('/api', rotasHealth);
+
+app.get('/', (req, res) => {
+  res.json({
+    nome: 'API do Agente de IA',
+    versao: '2.0.0',
+    tempoReal: 'Socket.io no mesmo endereco (path /socket.io)',
+    documentacao: 'Veja o README do repositorio',
+    health: '/api/health',
+  });
 });
 
-app.get('/api/health', (req, res) => {
-    res.status(200).json({
-        status: 'ok',
-        servico: 'campo-aberto',
-        timestamp: new Date().toISOString()
-    });
+// ---------- ROTAS DE AUTENTICAÇÃO (públicas) ----------
+app.use('/api/auth', rotasAuth);
+
+// ---------- ROTAS PROTEGIDAS ----------
+// O middleware de JWT é aplicado dentro de routes/chat.js
+app.use('/api/chat', rotasChat);
+
+// ---------- ROTAS ADMINISTRATIVAS (JWT + role admin, checados nas proprias rotas) ----------
+// GET /api/analytics/tokens
+app.use('/api/analytics', analyticsRoutes);
+
+// ---------- 404 ----------
+app.use((req, res) => {
+  res.status(404).json({ erro: 'Rota nao encontrada: ' + req.method + ' ' + req.originalUrl });
 });
 
-let conexaoMongo;
+// ---------- Tratador global de erros ----------
+app.use((erro, req, res, next) => {
+  console.error('[ERRO]', erro.message);
 
-function conectarMongo() {
-    if (!mongoUri) {
-        return Promise.reject(new Error('MONGO_URI não configurada.'));
-    }
+  if (erro.message && erro.message.startsWith('Origem nao permitida')) {
+    return res.status(403).json({ erro: erro.message });
+  }
+  if (erro.code === 'LIMIT_FILE_SIZE') {
+    return res.status(413).json({ erro: 'Imagem muito grande. O limite e de 5 MB.' });
+  }
+  return res.status(500).json({ erro: 'Erro interno do servidor', detalhe: erro.message });
+});
 
-    if (!conexaoMongo) {
-        conexaoMongo = mongoose.connect(mongoUri)
-            .then(() => console.log('Conectado ao MongoDB Atlas.'))
-            .catch((erro) => {
-                conexaoMongo = undefined;
-                throw erro;
-            });
-    }
+// ---------- Servidor HTTP compartilhado (Express + Socket.io) ----------
+// O Socket.io se pendura no MESMO servidor HTTP do Express: uma unica porta
+// atende as rotas REST e as conexoes WebSocket (exigencia do Render).
+const servidor = http.createServer(app);
+const io = configurarSocket(servidor);
+app.set('io', io); // as rotas REST podem avisar a sala (ex.: limpeza do historico)
 
-    return conexaoMongo;
+// ---------- Inicialização ----------
+async function iniciar(porta = PORTA) {
+  await conectarBanco();
+  await new Promise((resolve) => servidor.listen(porta, resolve));
+  console.log(`Servidor HTTP + Socket.io rodando na porta ${servidor.address().port}`);
+  console.log(`Health check: http://localhost:${servidor.address().port}/api/health`);
+  return servidor;
 }
 
-async function exigirMongo(req, res, next) {
-    try {
-        await conectarMongo();
-        return next();
-    } catch (erro) {
-        console.error('ERRO ao conectar ao MongoDB Atlas:', erro.message);
-        return res.status(503).json({ erro: 'Banco de dados indisponível.' });
-    }
-}
-
-app.post('/api/chat', conversarPublico);
-app.use('/api/auth', exigirMongo, authRoutes);
-app.use('/api/chat', exigirMongo, chatRoutes);
-
+// `node server.js` sobe o servidor; `require('./server')` (testes) apenas importa
 if (require.main === module) {
-    app.listen(porta, () => {
-        console.log(`Servidor da IA rodando em http://localhost:${porta}`);
-        console.log(`Rota disponível: POST http://localhost:${porta}/api/chat`);
-    });
+  iniciar().catch((erro) => {
+    console.error('Falha ao iniciar o servidor:', erro);
+    process.exit(1);
+  });
 }
 
-module.exports = app;
+module.exports = { app, servidor, io, iniciar };

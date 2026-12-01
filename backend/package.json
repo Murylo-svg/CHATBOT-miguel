@@ -1,25 +1,30 @@
 {
-  "name": "chatbot",
-  "version": "1.0.0",
-  "description": "",
+  "name": "agente-ia-backend",
+  "version": "3.0.0",
+  "description": "API do Agente de IA: sala publica em tempo real (Socket.io), memoria, JWT, RBAC e analytics de tokens do Gemini",
   "main": "server.js",
+  "engines": {
+    "node": ">=18.0.0"
+  },
   "scripts": {
     "start": "node server.js",
-    "cli": "node index.js"
+    "dev": "node --watch server.js",
+    "test": "node --test --test-concurrency=1 tests/*.test.js",
+    "admin": "node scripts/definirAdmin.js"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
-  "type": "commonjs",
   "dependencies": {
-    "@google/generative-ai": "^0.24.1",
-    "bcryptjs": "^3.0.2",
-    "cloudinary": "^2.11.0",
+    "bcryptjs": "^2.4.3",
+    "cloudinary": "^2.5.1",
     "cors": "^2.8.5",
-    "dotenv": "^18.0.3",
-    "express": "^5.1.0",
+    "dotenv": "^16.4.5",
+    "express": "^4.21.1",
     "jsonwebtoken": "^9.0.2",
-    "mongoose": "^8.18.0",
-    "multer": "^2.4.0"
+    "mongoose": "^8.8.0",
+    "multer": "^1.4.5-lts.1",
+    "socket.io": "^4.8.4"
+  },
+  "devDependencies": {
+    "mingo": "^7.2.7",
+    "socket.io-client": "^4.8.4"
   }
 }

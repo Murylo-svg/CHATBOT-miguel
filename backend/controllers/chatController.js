@@ -1,347 +1,250 @@
-const { GoogleGenerativeAI } = require('@google/generative-ai');
-const { v2: cloudinary } = require('cloudinary');
+/**
+ * Controller do chat: conversa privada (REST), resposta do Moderador Gemini na
+ * sala publica e registro do consumo de tokens do Google Gemini.
+ *
+ * Todo lugar que grava uma resposta do Gemini passa por aqui:
+ *   extrairTokensGastos(result) -> campos tokensGastos/tokensEntrada/tokensSaida/modeloIA
+ *   registrarGastoDeToken(mensagem) -> evento "novoGastoDeToken" so para administradores
+ */
 const Mensagem = require('../models/Mensagem');
+const { enviarImagem } = require('../services/cloudinary');
+const { conversar, INSTRUCAO_MODERADOR } = require('../services/gemini');
+const salaPublica = require('../services/salaPublica');
+const { diaNoFuso, horaNoFuso } = require('../config/fusoHorario');
 
-const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-cloudinary.config({
-    cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
-    api_key: process.env.CLOUDINARY_API_KEY,
-    api_secret: process.env.CLOUDINARY_API_SECRET
-});
-const modelosDisponiveis = [...new Set([
-    process.env.GEMINI_MODEL,
-    'gemini-3.8-flash',
-    'gemini-3.7-flash',
-    'gemini-flash-latest'
-].filter(Boolean))];
-const declaracaoClima = {
-    name: 'buscarClimaTempoReal',
-    description: 'Obtém a temperatura e a descrição do clima atual de uma cidade. Use quando a pergunta envolver tempo, temperatura ou chuva.',
-    parameters: {
-        type: 'OBJECT',
-        properties: {
-            cidade: {
-                type: 'STRING',
-                description: 'Nome da cidade para consultar. Exemplo: Londres ou Curitiba.'
-            }
+const LIMITE_HISTORICO = 20; // ultimas N mensagens enviadas como contexto
+
+// Conversa privada = mensagens sem sala (as da sala publica tem sala: 'publica')
+const PRIVADA = { sala: null };
+
+// Campos de consumo: administrativos, nunca devolvidos ao usuario comum
+const CAMPOS_ADMIN = '-tokensGastos -tokensEntrada -tokensSaida -modeloIA';
+
+// Sala do Socket.io com os paineis de administradores (entrada conferida no banco)
+const SALA_ADMINS = 'admins';
+let io = null;
+
+/** Chamado por socket/index.js ao subir: reaproveita o mesmo Socket.io do chat. */
+function definirSocketIO(instancia) {
+  io = instancia;
+}
+
+// ---------- Consumo de tokens ----------
+
+const inteiroValido = (valor) => Number.isInteger(valor) && valor >= 0;
+
+/**
+ * Le o consumo REAL informado pelo Google no resultado do Gemini.
+ * O resultado segue o formato do SDK oficial: result.response.usageMetadata.
+ *
+ * @returns {{tokensGastos: number, tokensEntrada: number, tokensSaida: number, modeloIA: string|null} | null}
+ *   null quando nao ha metadados validos: nesse caso nada e registrado (nada de estimativa).
+ */
+function extrairTokensGastos(result) {
+  const metadados = result && result.response && result.response.usageMetadata;
+  if (!metadados) return null;
+
+  const totalTokenCount = result.response.usageMetadata.totalTokenCount;
+  if (!inteiroValido(totalTokenCount) || totalTokenCount === 0) return null;
+
+  const valor = (campo) => (inteiroValido(metadados[campo]) ? metadados[campo] : 0);
+  return {
+    tokensGastos: totalTokenCount,
+    // Entrada: o prompt (historico, imagem, instrucoes) e o retorno das ferramentas
+    tokensEntrada: valor('promptTokenCount') + valor('toolUsePromptTokenCount'),
+    // Saida: o texto gerado e o "raciocinio" do modelo (cobrado como saida)
+    tokensSaida: valor('candidatesTokenCount') + valor('thoughtsTokenCount'),
+    modeloIA: result.modelo || null,
+  };
+}
+
+/**
+ * Avisa os paineis administrativos que uma resposta do Gemini foi gravada.
+ * Chamar SO depois de a mensagem estar salva no MongoDB.
+ *
+ * O evento vai apenas para a sala "admins" (usuarios comuns nunca recebem).
+ * Primeiro argumento: a quantidade de tokens, como pede a atividade.
+ * Segundo: detalhes para o dashboard nao contar a mesma mensagem duas vezes.
+ */
+function registrarGastoDeToken(mensagem, origem) {
+  const quantidade = mensagem && mensagem.tokensGastos;
+  if (!io || !inteiroValido(quantidade) || quantidade === 0) return false;
+
+  const criadaEm = mensagem.createdAt || new Date();
+  io.to(SALA_ADMINS).emit("novoGastoDeToken", quantidade, {
+    mensagemId: String(mensagem._id),
+    createdAt: new Date(criadaEm).toISOString(),
+    dia: diaNoFuso(criadaEm),
+    hora: horaNoFuso(criadaEm),
+    origem,
+    modelo: mensagem.modeloIA || null,
+  });
+  return true;
+}
+
+// ---------- Sala publica: resposta a @gemini / @bot ----------
+
+/**
+ * Pede ao Gemini a resposta para uma mensagem que mencionou o bot, grava com o
+ * consumo de tokens e avisa os administradores.
+ * @returns {Promise<object>} a resposta gravada (objeto simples)
+ */
+async function responderMencaoGemini(gatilho, imagem) {
+  const { historico, partesAtuais } = await salaPublica.montarContextoModerador(gatilho, imagem);
+
+  const result = await conversar(historico, partesAtuais, { instrucao: INSTRUCAO_MODERADOR });
+  const consumo = extrairTokensGastos(result);
+
+  const doc = await Mensagem.create({
+    usuario: gatilho.usuario,
+    autor: 'model',
+    sala: salaPublica.SALA,
+    nomeAutor: salaPublica.NOME_MODERADOR,
+    bot: 'gemini',
+    texto: result.texto,
+    ferramentaUsada: result.ferramentaUsada,
+    respostaA: gatilho._id,
+    ...consumo,
+  });
+
+  const resposta = doc.toObject();
+  registrarGastoDeToken(resposta, 'sala');
+  return resposta;
+}
+
+// ---------- Rotas REST (routes/chat.js) ----------
+
+/** GET /api/chat/sala?limite=100 — historico inicial da sala publica */
+async function historicoSala(req, res, next) {
+  try {
+    const mensagens = await salaPublica.buscarHistorico(req.query.limite);
+    return res.json({ sala: salaPublica.SALA, mensagens });
+  } catch (erro) {
+    return next(erro);
+  }
+}
+
+/** GET /api/chat/historico — conversa privada com o assistente */
+async function listarHistorico(req, res, next) {
+  try {
+    const mensagens = await Mensagem.find({ usuario: req.usuarioId, ...PRIVADA })
+      .select(CAMPOS_ADMIN)
+      .sort({ createdAt: 1 })
+      .limit(200)
+      .lean();
+
+    return res.json({ mensagens });
+  } catch (erro) {
+    return next(erro);
+  }
+}
+
+/**
+ * DELETE /api/chat/historico
+ * Apaga de verdade no banco, nao so na tela: a conversa privada, as mensagens
+ * que o usuario enviou na sala publica e as respostas do Gemini a ele.
+ * Quem estiver conectado na sala recebe `mensagensRemovidas` na hora.
+ */
+async function apagarHistorico(req, res, next) {
+  try {
+    const daSala = await Mensagem.find({ usuario: req.usuarioId, sala: salaPublica.SALA })
+      .select('_id')
+      .lean();
+    const resultado = await Mensagem.deleteMany({ usuario: req.usuarioId });
+
+    const ids = daSala.map((m) => String(m._id));
+    const socketIo = req.app.get('io');
+    if (socketIo && ids.length) socketIo.emit('mensagensRemovidas', { ids });
+
+    return res.json({
+      mensagem: 'Historico apagado.',
+      removidas: resultado.deletedCount,
+      removidasDaSala: ids.length,
+    });
+  } catch (erro) {
+    return next(erro);
+  }
+}
+
+/**
+ * POST /api/chat — conversa privada
+ * multipart/form-data: { mensagem: string, imagem?: File }
+ */
+async function enviarMensagem(req, res, next) {
+  try {
+    const texto = (req.body.mensagem || '').trim();
+    const arquivo = req.file;
+
+    if (!texto && !arquivo) {
+      return res.status(400).json({ erro: 'Envie uma mensagem ou uma imagem.' });
+    }
+
+    // ---------- 1. Upload da imagem (se houver) ----------
+    let imagemUrl = null;
+    if (arquivo) {
+      imagemUrl = await enviarImagem(arquivo.buffer, req.usuarioId);
+    }
+
+    // ---------- 2. Monta o historico no formato do Gemini ----------
+    const anteriores = await Mensagem.find({ usuario: req.usuarioId, ...PRIVADA })
+      .sort({ createdAt: -1 })
+      .limit(LIMITE_HISTORICO)
+      .lean();
+
+    const historico = anteriores
+      .reverse()
+      .map((m) => ({
+        role: m.autor,
+        parts: [{ text: m.texto || (m.imagemUrl ? '[imagem enviada]' : '') }],
+      }))
+      .filter((m) => m.parts[0].text);
+
+    // O Gemini exige que o historico comece com role 'user'
+    while (historico.length && historico[0].role !== 'user') {
+      historico.shift();
+    }
+
+    // ---------- 3. Partes da mensagem atual ----------
+    const partesAtuais = [];
+    if (arquivo) {
+      partesAtuais.push({
+        inlineData: {
+          mimeType: arquivo.mimetype,
+          data: arquivo.buffer.toString('base64'),
         },
-        required: ['cidade']
+      });
     }
+    partesAtuais.push({ text: texto || 'Descreva esta imagem.' });
+
+    // ---------- 4. Conversa com a IA e le o consumo real de tokens ----------
+    const result = await conversar(historico, partesAtuais);
+    const consumo = extrairTokensGastos(result);
+
+    // ---------- 5. Persiste os dois turnos (o consumo fica na resposta da IA) ----------
+    const [msgUsuario, msgIA] = await Mensagem.create([
+      { usuario: req.usuarioId, autor: 'user', texto, imagemUrl },
+      { usuario: req.usuarioId, autor: 'model', texto: result.texto, ferramentaUsada: result.ferramentaUsada, ...consumo },
+    ]);
+
+    registrarGastoDeToken(msgIA, 'chat-privado');
+
+    return res.json({
+      pergunta: msgUsuario,
+      resposta: msgIA,
+    });
+  } catch (erro) {
+    return next(erro);
+  }
+}
+
+module.exports = {
+  SALA_ADMINS,
+  definirSocketIO,
+  extrairTokensGastos,
+  registrarGastoDeToken,
+  responderMencaoGemini,
+  historicoSala,
+  listarHistorico,
+  apagarHistorico,
+  enviarMensagem,
 };
-
-async function conversar(req, res) {
-    const { pergunta } = req.body || {};
-
-    if (typeof pergunta !== 'string' || !pergunta.trim()) {
-        return res.status(400).json({
-            erro: "Você precisa enviar uma 'pergunta' no formato JSON."
-        });
-    }
-
-    try {
-        const textoPergunta = pergunta.trim();
-        const usuarioId = req.usuario.id;
-        console.log(`Nova pergunta recebida: "${textoPergunta}"`);
-
-        const historicoSalvo = await Mensagem.find({ usuarioId })
-            .select('role parts -_id')
-            .sort({ dataHora: -1 })
-            .limit(20)
-            .lean();
-        const historico = normalizarHistorico(historicoSalvo.reverse());
-        const prompt = [
-            'Você é um narrador de futebol empolgado e bem-humorado.',
-            'Responda em português do Brasil de forma clara e útil.',
-            `Responda à seguinte pergunta: ${textoPergunta}`
-        ].join(' ');
-        const resultado = await gerarComFallback(prompt, historico);
-        const resposta = resultado.response.text();
-
-        await Mensagem.create([
-            { usuarioId, role: 'user', parts: [{ text: textoPergunta }] },
-            { usuarioId, role: 'model', parts: [{ text: resposta }] }
-        ]);
-
-        return res.status(200).json({ sucesso: true, resposta });
-    } catch (erro) {
-        console.error('Erro no servidor:', erro.message);
-
-        if (erro.message.includes('[429')) {
-            return res.status(429).json({
-                erro: 'Limite da API Gemini atingido. Aguarde alguns segundos e tente novamente.'
-            });
-        }
-
-        if (erro.message.includes('[503')) {
-            return res.status(503).json({
-                erro: 'O serviço Gemini está temporariamente indisponível. Tente novamente em instantes.'
-            });
-        }
-
-        return res.status(500).json({ erro: 'Erro interno no servidor de IA.' });
-    }
-}
-
-async function conversarPublico(req, res) {
-    const { pergunta } = req.body || {};
-
-    if (typeof pergunta !== 'string' || !pergunta.trim()) {
-        return res.status(400).json({
-            erro: "Você precisa enviar uma 'pergunta' no formato JSON."
-        });
-    }
-
-    try {
-        const textoPergunta = pergunta.trim();
-        console.log(`Nova pergunta recebida: "${textoPergunta}"`);
-
-        const prompt = [
-            'Você é um robô sarcástico, mas prestativo.',
-            'Responda em português do Brasil.',
-            `Responda à seguinte pergunta: ${textoPergunta}`
-        ].join(' ');
-        const resultado = await gerarComFallback(prompt, []);
-        const resposta = resultado.response.text();
-
-        return res.status(200).json({ sucesso: true, resposta });
-    } catch (erro) {
-        console.error('Erro no servidor:', erro.message);
-
-        if (erro.message.includes('[429')) {
-            return res.status(429).json({
-                erro: 'Limite da API Gemini atingido. Aguarde alguns segundos e tente novamente.'
-            });
-        }
-
-        if (erro.message.includes('[503')) {
-            return res.status(503).json({
-                erro: 'O serviço Gemini está temporariamente indisponível. Tente novamente em instantes.'
-            });
-        }
-
-        return res.status(500).json({ erro: 'Erro interno no servidor de IA.' });
-    }
-}
-
-function normalizarHistorico(mensagens) {
-    const historico = [];
-
-    for (const mensagem of mensagens) {
-        const partes = mensagem.parts
-            .filter((parte) => typeof parte.text === 'string' && parte.text.trim())
-            .map((parte) => ({ text: parte.text }));
-
-        if (!partes.length) continue;
-        if (!historico.length && mensagem.role !== 'user') continue;
-
-        const ultimaMensagem = historico[historico.length - 1];
-
-        if (ultimaMensagem && ultimaMensagem.role === mensagem.role) {
-            ultimaMensagem.parts.push(...partes);
-        } else {
-            historico.push({ role: mensagem.role, parts: partes });
-        }
-    }
-
-    return historico;
-}
-
-async function limparMemoria(req, res) {
-    try {
-        const resultado = await Mensagem.deleteMany({ usuarioId: req.usuario.id });
-        return res.status(200).json({
-            sucesso: true,
-            apagadas: resultado.deletedCount,
-            mensagem: 'Memória da conversa apagada com sucesso.'
-        });
-    } catch (erro) {
-        console.error('Erro ao limpar memória:', erro.message);
-        return res.status(500).json({ erro: 'Não foi possível apagar a memória.' });
-    }
-}
-
-async function listarHistorico(req, res) {
-    try {
-        const mensagens = await Mensagem.find({ usuarioId: req.usuario.id })
-            .select('role parts imagemUrl dataHora -_id')
-            .sort({ dataHora: 1 })
-            .lean();
-
-        return res.status(200).json({ mensagens });
-    } catch (erro) {
-        console.error('Erro ao carregar histórico:', erro.message);
-        return res.status(500).json({ erro: 'Não foi possível carregar o histórico.' });
-    }
-}
-
-async function analisarImagem(req, res) {
-    if (!req.file) {
-        return res.status(400).json({ erro: 'Envie uma imagem no campo "imagem".' });
-    }
-
-    const prompt = typeof req.body.prompt === 'string' && req.body.prompt.trim()
-        ? req.body.prompt.trim()
-        : 'Descreva detalhadamente o que aparece nesta imagem.';
-
-    try {
-        const urlImagem = await enviarParaCloudinary(req.file.buffer);
-        const model = genAI.getGenerativeModel({
-            model: process.env.GEMINI_VISION_MODEL || 'gemini-3.5-flash-lite'
-        });
-        const resultado = await gerarComRetry(() => model.generateContent([
-            { text: prompt },
-            {
-                inlineData: {
-                    data: req.file.buffer.toString('base64'),
-                    mimeType: req.file.mimetype
-                }
-            }
-        ]));
-        const resposta = resultado.response.text();
-        const usuarioId = req.usuario.id;
-
-        await Mensagem.create([
-            { usuarioId, role: 'user', parts: [{ text: prompt }], imagemUrl: urlImagem },
-            { usuarioId, role: 'model', parts: [{ text: resposta }] }
-        ]);
-
-        return res.status(200).json({ sucesso: true, resposta, imagemUrl: urlImagem });
-    } catch (erro) {
-        console.error('Erro na análise de imagem:', erro.message);
-
-        if (erro.message.includes('[429')) {
-            return res.status(429).json({ erro: 'Limite da API Gemini atingido. Tente novamente mais tarde.' });
-        }
-
-        return res.status(500).json({ erro: 'Não foi possível analisar a imagem.' });
-    }
-}
-
-function enviarParaCloudinary(buffer) {
-    if (!process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET) {
-        return Promise.reject(new Error('Credenciais do Cloudinary não configuradas.'));
-    }
-
-    return new Promise((resolve, reject) => {
-        const upload = cloudinary.uploader.upload_stream(
-            { folder: 'campo-aberto' },
-            (erro, resultado) => erro ? reject(erro) : resolve(resultado.secure_url)
-        );
-        upload.end(buffer);
-    });
-}
-
-async function gerarComFallback(prompt, historico) {
-    for (let indice = 0; indice < modelosDisponiveis.length; indice += 1) {
-        const model = genAI.getGenerativeModel({
-            model: modelosDisponiveis[indice],
-            tools: [{ functionDeclarations: [declaracaoClima] }]
-        });
-
-        try {
-            return await executarConversa(model, prompt, historico);
-        } catch (erro) {
-            const modeloIndisponivel = erro.message.includes('[429') || erro.message.includes('[503');
-            const ultimoModelo = indice === modelosDisponiveis.length - 1;
-
-            if (!modeloIndisponivel || ultimoModelo) {
-                throw erro;
-            }
-
-            console.log(`Modelo indisponível. Tentando ${modelosDisponiveis[indice + 1]}...`);
-        }
-    }
-}
-
-async function executarConversa(model, prompt, historico) {
-    const chat = model.startChat({ history: historico });
-    let resultado = await gerarComRetry(() => chat.sendMessage(prompt));
-
-    for (let rodada = 0; rodada < 3; rodada += 1) {
-        const chamadas = resultado.response.functionCalls?.() || [];
-
-        if (!chamadas.length) {
-            return resultado;
-        }
-
-        const respostas = await Promise.all(chamadas.map(async (chamada) => ({
-            functionResponse: {
-                name: chamada.name,
-                response: await executarFerramenta(chamada.name, chamada.args || {})
-            }
-        })));
-
-        resultado = await gerarComRetry(() => chat.sendMessage(respostas));
-    }
-
-    throw new Error('O agente excedeu o limite de chamadas de ferramentas.');
-}
-
-async function executarFerramenta(nome, argumentos) {
-    if (nome === 'buscarClimaTempoReal') {
-        return buscarClimaTempoReal(argumentos.cidade);
-    }
-
-    return { erro: `Ferramenta desconhecida: ${nome}` };
-}
-
-async function buscarClimaTempoReal(cidade) {
-    const chaveClima = process.env.WEATHER_API_KEY;
-
-    if (!chaveClima) {
-        return { erro: 'A ferramenta de clima está sem WEATHER_API_KEY configurada.' };
-    }
-
-    if (typeof cidade !== 'string' || !cidade.trim()) {
-        return { erro: 'A cidade não foi informada.' };
-    }
-
-    const parametros = new URLSearchParams({
-        q: cidade.trim(),
-        appid: chaveClima,
-        units: 'metric',
-        lang: 'pt_br'
-    });
-    const response = await fetch(`https://api.openweathermap.org/data/2.5/weather?${parametros}`);
-
-    if (!response.ok) {
-        if (response.status === 404) {
-            return { erro: `Cidade não encontrada: ${cidade.trim()}.` };
-        }
-
-        return { erro: `A API de clima respondeu com status ${response.status}.` };
-    }
-
-    const dados = await response.json();
-
-    return {
-        cidade: dados.name,
-        pais: dados.sys?.country,
-        temperatura_celsius: dados.main?.temp,
-        sensacao_termica_celsius: dados.main?.feels_like,
-        descricao: dados.weather?.[0]?.description,
-        umidade_percentual: dados.main?.humidity,
-        vento_metros_por_segundo: dados.wind?.speed
-    };
-}
-
-async function gerarComRetry(operacao) {
-    const maxTentativas = 3;
-
-    for (let tentativa = 1; tentativa <= maxTentativas; tentativa += 1) {
-        try {
-            return await operacao();
-        } catch (erro) {
-            const modeloOcupado = erro.message.includes('[503');
-            const ultimaTentativa = tentativa === maxTentativas;
-
-            if (!modeloOcupado || ultimaTentativa) {
-                throw erro;
-            }
-
-            await new Promise((resolve) => setTimeout(resolve, tentativa * 2000));
-        }
-    }
-}
-
-module.exports = { conversar, conversarPublico, limparMemoria, listarHistorico, analisarImagem };
